@@ -107,7 +107,9 @@ function Invoke-ArmRestWithRetry {
                 $msg -match "Too Many Requests" -or
                 $msg -match "5\d\d" -or
                 $msg -match "tempor" -or
-                $msg -match "timeout"
+                $msg -match "timeout" -or
+                $msg -match "An error occurred while sending the request" -or
+                $msg -match "SSL connection could not be established"
             )
 
             if (-not $isTransient -or $attempt -ge $MaxAttempts) {
@@ -150,7 +152,7 @@ function Ensure-ContainerAndBuildSasUri {
         if (-not $CreateIfMissing) {
             throw "Container '$Container' does not exist in storage account '$AccountName'. Use -CreateContainerIfMissing to create it."
         }
-        Write-Log -Message "Container '$Container' not found. Creating it."
+        Write-Log -Message "Container '$Container' not found. Creating it." | Out-Host
         New-AzStorageContainer -Name $Container -Context $ctx | Out-Null
     }
 
@@ -166,17 +168,17 @@ function Ensure-ContainerAndBuildSasUri {
 
     if ($hasAsUserDelegation) {
         try {
-            Write-Log -Message "Generating container SAS using user delegation."
+            Write-Log -Message "Generating container SAS using user delegation." | Out-Host
             $sasToken = New-AzStorageContainerSASToken -Context $ctx -Name $Container -Permission rwdl -ExpiryTime $expiryUtc -AsUserDelegation
         }
         catch {
-            Write-Log -Level "WARN" -Message "User delegation SAS generation failed: $($_.Exception.Message). Falling back to module-compatible SAS generation."
+            Write-Log -Level "WARN" -Message "User delegation SAS generation failed: $($_.Exception.Message). Falling back to module-compatible SAS generation." | Out-Host
         }
     }
 
     if ([string]::IsNullOrWhiteSpace($sasToken)) {
         try {
-            Write-Log -Message "Generating container SAS using module-compatible parameters."
+            Write-Log -Message "Generating container SAS using module-compatible parameters." | Out-Host
             $sasToken = New-AzStorageContainerSASToken -Context $ctx -Name $Container -Permission rwdl -ExpiryTime $expiryUtc
         }
         catch {
@@ -184,20 +186,60 @@ function Ensure-ContainerAndBuildSasUri {
         }
     }
 
-    return "https://$AccountName.blob.core.windows.net/$Container$sasToken"
+    $sasText = ([string]$sasToken).Trim()
+    if ([string]::IsNullOrWhiteSpace($sasText)) {
+        throw "SAS token command returned an empty value."
+    }
+
+    if ($sasText -match '^https?://') {
+        return $sasText
+    }
+
+    if ($sasText.StartsWith('?')) {
+        return "https://$AccountName.blob.core.windows.net/$Container$sasText"
+    }
+
+    if ($sasText -match 'sig=') {
+        return "https://$AccountName.blob.core.windows.net/${Container}?$sasText"
+    }
+
+    throw "SAS token format is not recognized by this runbook. Raw token prefix: $($sasText.Substring(0, [Math]::Min(32, $sasText.Length)))"
 }
 
 function Get-HeaderValueInsensitive {
     param(
-        [Parameter(Mandatory = $true)]$Headers,
+        [Parameter()]$Headers,
         [Parameter(Mandatory = $true)][string]$Name
     )
 
-    foreach ($k in $Headers.Keys) {
-        if ($k -ieq $Name) {
-            return [string]$Headers[$k]
+    if ($null -eq $Headers) {
+        return $null
+    }
+
+    if ($Headers.PSObject.Properties['Keys']) {
+        foreach ($k in $Headers.Keys) {
+            if ($k -ieq $Name) {
+                return [string]$Headers[$k]
+            }
+        }
+        return $null
+    }
+
+    foreach ($p in $Headers.PSObject.Properties) {
+        if ($p.Name -ieq $Name) {
+            return [string]$p.Value
         }
     }
+
+    $headersText = [string]$Headers
+    if (-not [string]::IsNullOrWhiteSpace($headersText)) {
+        $pattern = "(?im)^" + [Regex]::Escape($Name) + "\s*:\s*(.+)$"
+        $m = [Regex]::Match($headersText, $pattern)
+        if ($m.Success) {
+            return [string]$m.Groups[1].Value.Trim()
+        }
+    }
+
     return $null
 }
 
@@ -227,6 +269,31 @@ function Get-ContextFieldValue {
         if ($fallback -and $null -ne $fallback.Value -and -not [string]::IsNullOrWhiteSpace([string]$fallback.Value)) {
             return [string]$fallback.Value
         }
+    }
+
+    return $null
+}
+
+function Get-OptionalPropertyValue {
+    param(
+        [Parameter()]$Object,
+        [Parameter(Mandatory = $true)][string]$PropertyName
+    )
+
+    if ($null -eq $Object) {
+        return $null
+    }
+
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($PropertyName)) {
+            return $Object[$PropertyName]
+        }
+        return $null
+    }
+
+    $prop = $Object | Get-Member -Name $PropertyName -MemberType NoteProperty, Property -ErrorAction SilentlyContinue
+    if ($prop) {
+        return $Object.$PropertyName
     }
 
     return $null
@@ -461,7 +528,27 @@ function Invoke-ExportOnce {
     Write-Log -Message "RDB is enabled with frequency '$($dbJson.properties.persistence.rdbFrequency)'."
 
     if ([string]::IsNullOrWhiteSpace($SasUri)) {
-        $SasUri = Ensure-ContainerAndBuildSasUri -AccountName $StorageAccountName -Container $ContainerName -Hours $SasTtlHours -CreateIfMissing:$CreateContainerIfMissing.IsPresent
+        $sasResult = Ensure-ContainerAndBuildSasUri -AccountName $StorageAccountName -Container $ContainerName -Hours $SasTtlHours -CreateIfMissing:$CreateContainerIfMissing.IsPresent
+
+        # Ensure we keep only the actual SAS URI when helper output includes log lines.
+        if ($sasResult -is [System.Array]) {
+            $sasCandidate = $sasResult |
+                Where-Object { $_ -is [string] -and $_ -match '^https://[^\s]+\?[^\s]+$' } |
+                Select-Object -Last 1
+
+            if ([string]::IsNullOrWhiteSpace([string]$sasCandidate)) {
+                $sasCandidate = [string]($sasResult | Select-Object -Last 1)
+            }
+
+            $SasUri = [string]$sasCandidate
+        }
+        else {
+            $SasUri = [string]$sasResult
+        }
+
+        if ([string]::IsNullOrWhiteSpace($SasUri) -or -not ($SasUri -match '^https://[^\s]+\?[^\s]+$')) {
+            throw "Generated SAS URI is invalid. Value type: $($sasResult.GetType().FullName)."
+        }
     }
 
     $maskedSas = Mask-QueryString -Uri $SasUri
@@ -493,7 +580,37 @@ function Invoke-ExportOnce {
         $pollResponse = Invoke-ArmRestWithRetry -Method GET -Path $pollPath
         $pollJson = Parse-JsonOrThrow -Response $pollResponse -Context "async operation polling"
 
-        $status = [string]$pollJson.status
+        $status = [string](Get-OptionalPropertyValue -Object $pollJson -PropertyName "status")
+
+        if ([string]::IsNullOrWhiteSpace($status)) {
+            $inner = Get-OptionalPropertyValue -Object $pollJson -PropertyName "properties"
+            $status = [string](Get-OptionalPropertyValue -Object $inner -PropertyName "status")
+        }
+
+        if ([string]::IsNullOrWhiteSpace($status)) {
+            $inner = Get-OptionalPropertyValue -Object $pollJson -PropertyName "properties"
+            $status = [string](Get-OptionalPropertyValue -Object $inner -PropertyName "provisioningState")
+        }
+
+        if ([string]::IsNullOrWhiteSpace($status)) {
+            $status = [string](Get-OptionalPropertyValue -Object $pollJson -PropertyName "provisioningState")
+        }
+
+        if ([string]::IsNullOrWhiteSpace($status)) {
+            $pollCode = [string](Get-OptionalPropertyValue -Object $pollJson -PropertyName "code")
+            if (-not [string]::IsNullOrWhiteSpace($pollCode)) {
+                if ($pollCode -ieq "OperationSucceeded") {
+                    $status = "Succeeded"
+                }
+                elseif ($pollCode -ieq "OperationFailed") {
+                    $status = "Failed"
+                }
+                elseif ($pollCode -ieq "OperationCanceled") {
+                    $status = "Canceled"
+                }
+            }
+        }
+
         if ([string]::IsNullOrWhiteSpace($status)) {
             Write-Log -Level "WARN" -Message "No status field in poll response, continuing. Raw content: $($pollResponse.Content)"
         }
